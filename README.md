@@ -1,15 +1,216 @@
 # Chombo_BX
 
-Chombo_BX provides point-value prolongation and 2:1 restriction on the
-two-dimensional Cartoon grid used by N-2-cartoon-bosonstar-binary.
-Build with `DIM=2` using the application's compiler, MPI, and HDF5 settings,
-then point the application's `CHOMBO_HOME` to this tree's `lib` directory.
-See [Copyright.txt](Copyright.txt) for the Chombo license.
-This is a copy of Chombo version 3.2 available at
-https://commons.lbl.gov/display/chombo
-with updates and tweaks for GRChombo.
-Please see the Chombo readme below. The GRChombo collaboration is only a
-a user of Chombo. We are not affiliated to or endorsed by LBNL.
+Chombo_BX is a Chombo 3.2 derivative for cell-centred finite-difference
+evolutions on the two-dimensional Cartoon grid. It transfers **point
+values** between adaptive mesh refinement (AMR) levels. The same
+`DIM=2` installation supports the 3+1D, 4+1D, and 5+1D executables of the
+boson-star application. [Chombo for GRChombo](https://github.com/GRTLCollaboration/Chombo) · [Boson-star application](https://github.com/boxuange/N-2-cartoon-bosonstar)
+
+## Build Chombo_BX on Linux or an HPC cluster
+
+The MPI build needs GNU Make, a C++14-capable compiler, GNU Fortran, an MPI
+C++ wrapper, parallel HDF5, BLAS, LAPACK, Perl, and C shell. On a cluster,
+load the compiler, MPI, and HDF5 modules for the target machine before
+building the library and the application. Use one consistent toolchain for
+both builds.
+
+From a directory where you keep your source checkouts, clone the library.
+
+~~~bash
+workspace=$PWD
+git clone git@github.com:boxuange/Chombo_BX.git "$workspace/Chombo_BX"
+cd "$workspace/Chombo_BX"
+~~~
+
+Create `lib/mk/Make.defs.local` for your machine. The following configuration
+uses the system GNU, Open MPI, and parallel HDF5 installations on Ubuntu
+24.04. Adapt the compiler names and HDF5 include and library paths for your
+cluster. [Chombo configuration template](lib/mk/Make.defs.local.template)
+
+~~~make
+DIM ?= 2
+PRECISION = DOUBLE
+DEBUG = FALSE
+OPT = TRUE
+USE_64 = TRUE
+NAMESPACE = TRUE
+
+CXX = g++
+FC = gfortran
+MPI = TRUE
+MPICXX = mpicxx
+OPENMPCC = TRUE
+
+USE_HDF = TRUE
+HDFMPIINCFLAGS = -I/usr/include/hdf5/openmpi
+HDFMPILIBFLAGS = -L/usr/lib/x86_64-linux-gnu/hdf5/openmpi -lhdf5 -lz
+HDFINCFLAGS = $(HDFMPIINCFLAGS)
+HDFLIBFLAGS = $(HDFMPILIBFLAGS)
+
+USE_LAPACK = TRUE
+syslibflags = -llapack -lblas
+~~~
+
+Build the libraries used by the Cartoon evolution.
+
+~~~bash
+make -C lib DIM=2 -j8 BaseTools BoxTools AMRTools AMRTimeDependent
+~~~
+
+Build Chombo_BX once per toolchain and library configuration. The physical
+spatial dimension is selected when compiling the boson-star application.
+All three executables use the same two-dimensional Chombo grid and the same
+compiled libraries.
+
+## Link the boson-star application
+
+Clone the application alongside Chombo_BX. In its
+`Examples/ScalarField_2D/Chombo_BX.local.mk`, set `CHOMBO_BX_HOME` to the
+absolute path to `Chombo_BX/lib`. This setting applies to the boson-star
+project and lets other projects keep their own Chombo installation.
+
+~~~bash
+git clone git@github.com:boxuange/N-2-cartoon-bosonstar.git \
+    "$workspace/N-2-cartoon-bosonstar-binary"
+cd "$workspace/N-2-cartoon-bosonstar-binary"
+printf 'CHOMBO_BX_HOME := %s\n' "$workspace/Chombo_BX/lib" \
+    > Examples/ScalarField_2D/Chombo_BX.local.mk
+make all -j8
+~~~
+
+Use the executable whose physical dimension matches the parameter file.
+Paths in the table are relative to `Examples/ScalarField_2D`.
+
+| Spacetime | `physical_spacedim` | Executable |
+| --- | --- | --- |
+| 3+1D | 3 | `.cartoon-build/N3/Main_ScalarField2D_N3.ex` |
+| 4+1D | 4 | `.cartoon-build/N4/Main_ScalarField2D_N4.ex` |
+| 5+1D | 5 | `.cartoon-build/N5/Main_ScalarField2D_N5.ex` |
+
+The three builds share the same library. `make all -j8 N=5` selects just the
+5+1D executable. `make clean` and `make realclean` in the application remove
+its generated build products for all dimensions. To stage an executable
+that generates a higher-dimensional radial profile, keep its generated
+`fshoot` and `single_star.par` beside it. [Application build and run guide](https://github.com/boxuange/N-2-cartoon-bosonstar/blob/b3a0cea30a517521cb58edcd4efe0677cbc0b7fe/README.md)
+
+Build scripts retain their Unix executable modes in Git, so a Linux
+checkout can run the build helpers directly.
+
+## Why the original AMR transfers were a poor fit
+
+The Cartoon evolution stores each evolved field as a sample at the cell
+centre. The original Chombo fourth-order interpolation stencil constructs
+its polynomial moments from **cell averages**. Its arithmetic
+fine-to-coarse restriction also averages the child cells. Those operations
+are appropriate for cell-average data and change the meaning of a
+cell-centre sample when used on point values.
+
+For a one-dimensional illustration, let `h` be the fine-cell spacing and
+put the parent-cell centre at `x = 0`. The two child centres are at
+`x = ±h/2`. Averaging these point samples gives
+`f(0) + h² f''(0)/8 + O(h⁴)`. The leading curvature term is a transfer
+error for the desired point value `f(0)`. The corresponding mismatch in
+coarse-to-fine interpolation also affects ghost cells next to refinement
+interfaces, where the evolution differentiates the reconstructed field.
+In the 4+1D test below, the original library produced increasing
+full-domain constraint RMS with resolution even when the AMR hierarchy was
+held fixed during evolution.
+
+## What Chombo_BX changes
+
+Both changes are selected at compile time for `CH_SPACEDIM == 2`.
+
+| Source file | Operation | Point-value rule |
+| --- | --- | --- |
+| `FourthOrderInterpStencil.cpp` | Coarse-to-fine prolongation and fine ghost-cell filling | Build the fourth-order polynomial stencil from powers evaluated at coarse and fine cell centres. In units of the coarse spacing, the fine-centre coordinate within a parent is `(i + 0.5)/r - 0.5` for refinement ratio `r`. |
+| `CoarseAverage.cpp` | Fine-to-coarse restriction | For arithmetic restriction at 2:1, interpolate at the parent centre with a tensor product of four fine samples in each direction. Use the centred weights `[-1, 9, 9, -1]/16` along each axis where possible. At a patch edge, shift the stencil into valid fine cells. |
+
+The restriction path requires at least four valid cells in each direction.
+For other grid dimensions, refinement ratios, averaging modes, and narrow
+patches, restriction uses the original averaging rules. In two grid
+dimensions, callers of the modified fourth-order stencil use point
+prolongation. Other grid dimensions use the original polynomial moments.
+The application determines which cells to tag, when to regrid, and which
+outer-boundary conditions to apply.
+[Prolongation source](lib/src/AMRTools/FourthOrderInterpStencil.cpp) · [Restriction source](lib/src/AMRTools/CoarseAverage.cpp)
+
+A manufactured cubic point-value test measured maximum absolute errors of
+`2.93e-14` for prolongation and `8.94e-15` for ghost filling. Restriction
+returned the expected values in that test.
+
+## Example results for higher-dimensional boson-star binaries
+
+### Isolating the transfer change in 4+1D
+
+The two runs at each resolution used the same 4+1D application objects and
+the same fixed-hierarchy parameters. The trial replaced the two transfer
+objects in the link. This comparison isolates the effect of the transfer
+rules from changes to the outer boundary and refinement settings. The
+columns use the base-grid resolutions `N1 = 64, 128, 256`. Values are
+constraint RMS at `t = 8`.
+
+| Region and constraint | Transfers | N1 = 64 | N1 = 128 | N1 = 256 |
+| --- | --- | ---: | ---: | ---: |
+| Full domain, Hamiltonian | Original Chombo | 5.036e-9 | 6.080e-9 | 6.918e-9 |
+| Full domain, Hamiltonian | Point values | 3.898e-9 | 4.323e-9 | 4.142e-9 |
+| Full domain, momentum | Original Chombo | 1.656e-9 | 2.320e-9 | 2.999e-9 |
+| Full domain, momentum | Point values | 5.816e-10 | 9.851e-10 | 1.202e-9 |
+| Left stellar neighbourhood, Hamiltonian | Original Chombo | 8.460e-7 | 1.628e-6 | 2.281e-6 |
+| Left stellar neighbourhood, Hamiltonian | Point values | 8.461e-7 | 5.359e-8 | 7.807e-9 |
+| Left stellar neighbourhood, momentum | Original Chombo | 3.238e-7 | 7.587e-7 | 1.718e-6 |
+| Left stellar neighbourhood, momentum | Point values | 3.236e-7 | 2.035e-8 | 3.594e-9 |
+
+The transfer change restored decreasing RMS with refinement in the left
+stellar neighbourhood. At `N1 = 256` the Hamiltonian and momentum RMS
+there were about 292 and 478 times smaller, respectively. The
+full-domain RMS was lower at all three resolutions in this comparison,
+and its resolution sequence was still nonmonotone or increasing. This
+isolated test establishes the improvement from the transfer change.
+
+### Combined 4+1D and 5+1D configurations
+
+The release runs combined Chombo_BX point transfers with the application's
+resolution-dependent refinement coverage and Sommerfeld settings. Both
+runs used `L = 512`, `N2 = N1/2` and fixed refinement hierarchies during
+evolution. The 4+1D setup used six refined levels above the base grid and
+sampled the Sommerfeld right-hand side at the nearest valid cell. The 5+1D
+setup used two refined levels and sampled it at the third valid cell. These
+application settings are part of the measured result. [Parameters and reproduction commands](https://github.com/boxuange/N-2-cartoon-bosonstar/blob/b3a0cea30a517521cb58edcd4efe0677cbc0b7fe/Examples/ScalarField_2D/convergence/README.md)
+
+Across `t = 0, 2, 4, 6, 8`, Hamiltonian and momentum RMS decreased from
+`N1 = 64` to `128` to `256` in both the full domain and the neighbourhood
+of each star. The full-domain diagnostic weights the composite AMR grid
+by proper volume. The stellar masks use coordinate radii of 6 for 4+1D
+and 40 for 5+1D. The table shows `t = 8`, with the left stellar
+neighbourhood as the local example. The right star showed the same
+monotonic trend.
+
+| Spacetime | Region | Constraint RMS | N1 = 64 | N1 = 128 | N1 = 256 |
+| --- | --- | --- | ---: | ---: | ---: |
+| 4+1D | Full domain | Hamiltonian | 8.039e-10 | 1.424e-10 | 3.303e-11 |
+| 4+1D | Full domain | Momentum | 4.484e-10 | 3.394e-11 | 1.148e-11 |
+| 4+1D | Left star | Hamiltonian | 8.461e-7 | 5.359e-8 | 7.729e-9 |
+| 4+1D | Left star | Momentum | 3.236e-7 | 2.035e-8 | 3.379e-9 |
+| 5+1D | Full domain | Hamiltonian | 4.432e-9 | 1.943e-10 | 1.347e-10 |
+| 5+1D | Full domain | Momentum | 1.184e-9 | 7.614e-11 | 5.739e-11 |
+| 5+1D | Left star | Hamiltonian | 4.395e-7 | 1.534e-8 | 1.362e-9 |
+| 5+1D | Left star | Momentum | 1.173e-7 | 5.247e-9 | 5.761e-10 |
+
+These are residual RMS comparisons for the listed short fixed-hierarchy
+runs. A convergence-order measurement requires additional comparisons of
+differences between resolutions in a common norm.
+
+A fresh Linux source build produced all four required libraries. With
+those libraries, the application reproduced the full-domain constraint
+diagnostics in both dimensions at `N1 = 64` through `t = 2`.
+
+## License and upstream documentation
+
+The Chombo source and its upstream acknowledgements are retained under
+the Chombo license. [Copyright and license](Copyright.txt) · [Chombo for GRChombo](https://github.com/GRTLCollaboration/Chombo)
+
+<details>
+<summary>Original Chombo README</summary>
 
 # The Chombo readme
 
@@ -378,3 +579,4 @@ This work will depend on demand.
 3. HDF5 currently does not supply an MT-safe version, although the
 next major release does make this promise.
 
+</details>
